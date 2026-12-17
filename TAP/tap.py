@@ -1262,21 +1262,14 @@ class Tap:
                 logging.debug (f'statuspath= {self.statuspath:s}')
 
 
-            self.__writeStatusMsg__(self.statuspath, self.statdict,
-                                    self.param)
+            self.__respondAsyncAndDetach__()
 
             if self.debug:
                 logging.debug('')
-                logging.debug ('call printAsyncResponse')
-
-            self.__printAsyncResponse__(self.statusurl)
-            
-            if self.debug:
-                logging.debug('')
-                logging.debug(f'returned printAsyncResponse')
+                logging.debug(f'async worker detached: pid= {self.pid:d}')
 
         #
-        # } end async submit case 
+        # } end async submit case
         #
 
         #
@@ -2495,7 +2488,7 @@ class Tap:
     def __printAsyncResponse__(self, statusurl, **kwargs):
 
         #
-        # async: return statusurl and kill the parent process
+        # async: return statusurl; the caller ends the request by exiting
         #
 
         print("HTTP/1.1 303 See Other\r")
@@ -2503,19 +2496,121 @@ class Tap:
         print("Redirect Location: %s" % statusurl)
         sys.stdout.flush()
 
-        time.sleep(2.0)
+        return
+
+
+    def __respondAsyncAndDetach__(self, **kwargs):
+        """Publish the async job, answer the client and detach the search.
+
+        The process the web server started writes the status document,
+        sends the 303 and exits, which ends the request. A forked child
+        leaves the session, points fds 0-2 at /dev/null, waits until the
+        job is published and returns to run the search. Earlier versions
+        sent the 303 and SIGKILLed os.getppid() instead; under mod_cgid
+        that parent is the shared cgid daemon, so every async submit
+        failed concurrent CGI requests with 503 until Apache restarted it.
+
+        Returns:
+            None, in the detached child (or in the request process when
+            fork fails). The request process exits and never returns.
+        """
+        sys.stdout.flush()
+        sys.stderr.flush()
+
+        try:
+            readfd, writefd = os.pipe()
+            pid = os.fork()
+
+        except OSError as e:
+
+            # No fork: answer from this process and run the job here,
+            # tied to the request's lifetime.
+            logging.error(f'Could not fork async worker: {str(e)}')
+
+            self.__writeStatusMsg__(self.statuspath, self.statdict,
+                                    self.param)
+            self.__printAsyncResponse__(self.statusurl)
+            return
+
+        if (pid > 0):
+        #
+        # { request process: publish the job, answer, then _exit so
+        #   neither Python teardown nor mod_cgid's SIGTERM reaches the job
+        #
+            os.close(readfd)
+
+            self.statdict['process_id'] = pid
+
+            published = False
+
+            try:
+                self.__writeStatusMsg__(self.statuspath, self.statdict,
+                                        self.param)
+                published = True
+
+                self.__printAsyncResponse__(self.statusurl)
+
+            except Exception as e:
+                logging.error(f'Async response failed: {str(e)}')
+
+            finally:
+
+                # A client hang-up does not cancel a published job, so the
+                # child is released whenever the status document exists.
+                if published:
+                    try:
+                        os.write(writefd, b'1')
+
+                    except OSError as e:
+                        logging.error(
+                            f'Could not release async worker: {str(e)}')
+
+                os.close(writefd)
+
+            os._exit(0)
+        #
+        # } end request process
+        #
 
         #
-        # Shut down parent program
+        # { child: leave the request, drop every handle on the server
+        #   socket (fd 0 too: mod_cgid uses one socket for stdin and stdout)
         #
+        os.close(writefd)
 
-        os.kill(os.getppid(), signal.SIGKILL)
+        self.pid = os.getpid()
+        self.statdict['process_id'] = self.pid
 
-        if self.debug:
-            logging.debug('')
-            logging.debug('parent process killed')
+        os.setsid()
+
+        devnull = os.open(os.devnull, os.O_RDWR)
+
+        for fd in (0, 1, 2):
+            os.dup2(devnull, fd)
+
+        if (devnull > 2):
+            os.close(devnull)
+
+        # Block until the request process has written EXECUTING, so a
+        # fast search cannot be overwritten by it.
+        published = b''
+
+        try:
+            published = os.read(readfd, 1)
+
+        except OSError as e:
+            logging.error(f'Async worker handshake failed: {str(e)}')
+
+        os.close(readfd)
+
+        if (len(published) == 0):
+            logging.error('Async request exited before publishing the job')
+            os._exit(1)
 
         return
+        #
+        # } end child
+        #
 
 
     def __writeStatusMsg__(self, statuspath, statdict, param, **kwargs):
